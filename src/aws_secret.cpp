@@ -8,10 +8,12 @@
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/os_util.hpp"
 #include "duckdb/main/settings.hpp"
 
 #include <aws/core/Aws.h>
@@ -25,10 +27,17 @@
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
 #include <aws/rds/RDSClient.h>
 #include <aws/sts/STSClient.h>
+#include <mutex>
 
 #include <sys/stat.h>
 
 namespace duckdb {
+
+#if defined(__EMSCRIPTEN__)
+static constexpr bool AWS_DISABLE_IMDS = true;
+#else
+static constexpr bool AWS_DISABLE_IMDS = false;
+#endif
 
 //! We use a global here to store the path that is selected on the ICAPI::InitializeCurl call
 static string SELECTED_CURL_CERT_PATH;
@@ -61,7 +70,12 @@ static string DuckDBAwsUserAgentAppId() {
 
 //! See aws_client.hpp for rationale.
 Aws::Client::ClientConfiguration BuildClientConfigWithCa() {
-	Aws::Client::ClientConfiguration cfg;
+	// With no region in the environment or a profile, the default constructor asks the EC2 metadata
+	// service for one. A browser cannot reach 169.254.169.254, and the request is a synchronous XHR
+	// without a timeout, so every client construction would block for minutes. Callers set the region.
+	Aws::Client::ClientConfigurationInitValues init;
+	init.shouldDisableIMDS = AWS_DISABLE_IMDS;
+	Aws::Client::ClientConfiguration cfg(init);
 	if (!SELECTED_CURL_CERT_PATH.empty()) {
 		cfg.caFile = SELECTED_CURL_CERT_PATH;
 	}
@@ -91,6 +105,34 @@ static void ParseCoreS3Config(CreateSecretInput &input, KeyValueSecret &secret) 
 			secret.secret_map[Identifier(val)] = set_region_param->second;
 		}
 	}
+}
+
+//! Reads the server-side encryption options. They mirror KMS_KEY_ID and SSE_C_KEY of the httpfs `config`
+//! provider, so a credential_chain secret can write encrypted objects and keep encrypting them across refreshes.
+static void ParseServerSideEncryptionConfig(CreateSecretInput &input, KeyValueSecret &secret) {
+	auto kms_key_id = input.options.find("kms_key_id");
+	if (kms_key_id != input.options.end()) {
+		secret.secret_map["kms_key_id"] = kms_key_id->second.ToString();
+	}
+	auto sse_c_key = input.options.find("sse_c_key");
+	if (sse_c_key == input.options.end()) {
+		return;
+	}
+	auto key = sse_c_key->second.ToString();
+	// Same check as httpfs: canonical base64 of exactly 32 bytes. The error never echoes the key.
+	string decoded_key;
+	try {
+		decoded_key = Blob::FromBase64(key);
+	} catch (std::exception &) {
+		throw InvalidInputException("SSE_C_KEY must be a valid base64-encoded 256-bit key");
+	}
+	if (decoded_key.size() != 32 || Blob::ToBase64(decoded_key) != key) {
+		throw InvalidInputException("SSE_C_KEY must be a valid base64-encoded 256-bit key");
+	}
+	secret.secret_map["sse_c_key"] = key;
+	secret.redact_keys.insert("sse_c_key");
+	// With REFRESH 'auto', refresh_info holds a copy of every CREATE SECRET option, including the key.
+	secret.redact_keys.insert("refresh_info");
 }
 
 //! This constructs the base S3 Type secret
@@ -129,9 +171,9 @@ Aws::Config::Profile GetAwsProfile(const std::string &profile_name, const bool r
 //! Generate a custom credential provider chain for authentication
 class DuckDBCustomAWSCredentialsProviderChain : public Aws::Auth::AWSCredentialsProviderChain {
 public:
-	explicit DuckDBCustomAWSCredentialsProviderChain(const string &credential_chain, const bool require_credentials,
-	                                                 const string &profile = "", const string &assume_role_arn = "",
-	                                                 const string &external_id = "",
+	explicit DuckDBCustomAWSCredentialsProviderChain(DatabaseInstance &db, const string &credential_chain,
+	                                                 const bool require_credentials, const string &profile = "",
+	                                                 const string &assume_role_arn = "", const string &external_id = "",
 	                                                 const string &web_identity_token_file = "",
 	                                                 const string &session_name = "") {
 		auto chain_list = StringUtil::Split(credential_chain, ';');
@@ -162,20 +204,28 @@ public:
 			} else if (item == "env") {
 				AddProvider(std::make_shared<Aws::Auth::EnvironmentAWSCredentialsProvider>());
 			} else if (item == "instance") {
-				/* Credentials provider implementation that loads credentials from the Amazon EC2 Instance Metadata
-				 * Service. */
-				AddProvider(std::make_shared<Aws::Auth::InstanceProfileCredentialsProvider>());
+				if constexpr (AWS_DISABLE_IMDS) {
+					// EC2 metadata is unavailable in browsers and the request would block the DuckDB worker.
+					throw InvalidConfigurationException(
+					    "Chain value 'instance' is not available under WebAssembly: the EC2 "
+					    "instance metadata service cannot be reached from a browser");
+				} else {
+					/* Credentials provider implementation that loads credentials from the Amazon EC2 Instance Metadata
+					 * Service. */
+					AddProvider(std::make_shared<Aws::Auth::InstanceProfileCredentialsProvider>());
+				}
 			} else if (item == "container") {
 				// Container credentials (ECS task role, EKS Pod Identity): resolved from the endpoint
 				// advertised by the AWS_CONTAINER_* environment variables the container runtime sets,
 				// constructed the same way the SDK's DefaultAWSCredentialsProviderChain does it.
 				// https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html
 				using Aws::Auth::GeneralHTTPCredentialsProvider;
+				auto &os_util = OSUtil::Get(db);
 				auto container_provider = std::make_shared<GeneralHTTPCredentialsProvider>(
-				    FileSystem::GetEnvVariable(GeneralHTTPCredentialsProvider::AWS_CONTAINER_CREDENTIALS_RELATIVE_URI),
-				    FileSystem::GetEnvVariable(GeneralHTTPCredentialsProvider::AWS_CONTAINER_CREDENTIALS_FULL_URI),
-				    FileSystem::GetEnvVariable(GeneralHTTPCredentialsProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN),
-				    FileSystem::GetEnvVariable(GeneralHTTPCredentialsProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE));
+				    os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_CREDENTIALS_RELATIVE_URI),
+				    os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_CREDENTIALS_FULL_URI),
+				    os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN),
+				    os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE));
 				if (!container_provider->IsValid()) {
 					throw InvalidConfigurationException(
 					    "Chain value 'container' requires container credentials to be available: "
@@ -255,6 +305,14 @@ public:
 		}
 	}
 };
+
+static std::shared_ptr<Aws::Auth::AWSCredentialsProvider> BuildDefaultAwsCredentialsProvider(DatabaseInstance &db) {
+	if constexpr (AWS_DISABLE_IMDS) {
+		return Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>("DuckDBAwsDefault", db, "env;config", false);
+	} else {
+		return Aws::MakeShared<Aws::Auth::DefaultAWSCredentialsProviderChain>("DuckDBAwsDefault");
+	}
+}
 
 string TryGetStringParam(CreateSecretInput &input, const string &param_name) {
 	auto param_lookup = input.options.find(param_name);
@@ -395,16 +453,16 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 	for (const auto &item : StringUtil::Split(chain, ';')) {
 		if (item == "container") {
 			using Aws::Auth::GeneralHTTPCredentialsProvider;
-			DUCKDB_LOG_DEBUG(
-			    context,
-			    "aws.CredentialChain: container credentials config: relative_uri='%s', full_uri='%s', "
-			    "auth_token_file='%s', auth_token %s",
-			    FileSystem::GetEnvVariable(GeneralHTTPCredentialsProvider::AWS_CONTAINER_CREDENTIALS_RELATIVE_URI),
-			    FileSystem::GetEnvVariable(GeneralHTTPCredentialsProvider::AWS_CONTAINER_CREDENTIALS_FULL_URI),
-			    FileSystem::GetEnvVariable(GeneralHTTPCredentialsProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE),
-			    FileSystem::GetEnvVariable(GeneralHTTPCredentialsProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN).empty()
-			        ? "unset"
-			        : "set");
+			auto &os_util = OSUtil::Get(*context.db);
+			DUCKDB_LOG_DEBUG(context,
+			                 "aws.CredentialChain: container credentials config: relative_uri='%s', full_uri='%s', "
+			                 "auth_token_file='%s', auth_token %s",
+			                 os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_CREDENTIALS_RELATIVE_URI),
+			                 os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_CREDENTIALS_FULL_URI),
+			                 os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE),
+			                 os_util.GetEnv(GeneralHTTPCredentialsProvider::AWS_CONTAINER_AUTHORIZATION_TOKEN).empty()
+			                     ? "unset"
+			                     : "set");
 			break;
 		}
 	}
@@ -416,9 +474,9 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		if (chain.empty()) {
 			throw InvalidConfigurationException("Invalid RDS secret parameters, 'CHAIN' option must be specified");
 		}
-		auto provider = Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>("rds", chain, require_credentials,
-		                                                                         profile, assume_role, external_id,
-		                                                                         web_identity_token_file, session_name);
+		auto provider = Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>(
+		    "rds", *context.db, chain, require_credentials, profile, assume_role, external_id, web_identity_token_file,
+		    session_name);
 		return CreateRDSSecretWithProvider(provider, input, region);
 	}
 
@@ -430,16 +488,15 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 	}
 
 	if (!chain.empty()) {
-		DuckDBCustomAWSCredentialsProviderChain provider(chain, require_credentials, profile, assume_role, external_id,
-		                                                 web_identity_token_file, session_name);
+		DuckDBCustomAWSCredentialsProviderChain provider(*context.db, chain, require_credentials, profile, assume_role,
+		                                                 external_id, web_identity_token_file, session_name);
 		credentials = provider.GetAWSCredentials();
 	} else {
 		if (input.options.find("profile") != input.options.end()) {
 			Aws::Auth::ProfileConfigFileAWSCredentialsProvider provider(profile.c_str());
 			credentials = provider.GetAWSCredentials();
 		} else {
-			Aws::Auth::DefaultAWSCredentialsProviderChain provider;
-			credentials = provider.GetAWSCredentials();
+			credentials = BuildDefaultAwsCredentialsProvider(*context.db)->GetAWSCredentials();
 		}
 	}
 
@@ -450,7 +507,8 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		// Then we create the credentials using an sts provider. This (should) be the default behavior of the SDK
 		// see https://docs.aws.amazon.com/sdk-for-cpp/v1/developer-guide/credproviders.html
 		chain = "config";
-		DuckDBCustomAWSCredentialsProviderChain provider(chain, require_credentials, profile, assume_role, external_id);
+		DuckDBCustomAWSCredentialsProviderChain provider(*context.db, chain, require_credentials, profile, assume_role,
+		                                                 external_id);
 		credentials = provider.GetAWSCredentials();
 	}
 
@@ -527,6 +585,7 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 	}
 
 	ParseCoreS3Config(input, *result);
+	ParseServerSideEncryptionConfig(input, *result);
 
 	// Set endpoint defaults TODO: move to consumer side of secret
 	auto endpoint_lu = result->secret_map.find("endpoint");
@@ -581,29 +640,37 @@ static unique_ptr<BaseSecret> CreateAWSSecretFromNone(ClientContext &, CreateSec
 }
 
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider>
-BuildAwsCredentialsProvider(const std::string &chain, bool require_credentials, const std::string &profile,
-                            const std::string &assume_role_arn, const std::string &external_id,
-                            const std::string &web_identity_token_file, const std::string &session_name) {
+BuildAwsCredentialsProvider(DatabaseInstance &db, const std::string &chain, bool require_credentials,
+                            const std::string &profile, const std::string &assume_role_arn,
+                            const std::string &external_id, const std::string &web_identity_token_file,
+                            const std::string &session_name) {
 	if (chain.empty()) {
 		if (!profile.empty()) {
 			return Aws::MakeShared<Aws::Auth::ProfileConfigFileAWSCredentialsProvider>("DuckDBAwsProfile",
 			                                                                           profile.c_str());
 		}
-		return Aws::MakeShared<Aws::Auth::DefaultAWSCredentialsProviderChain>("DuckDBAwsDefault");
+		return BuildDefaultAwsCredentialsProvider(db);
 	}
-	return Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>("DuckDBCustomChain", chain, require_credentials,
+	return Aws::MakeShared<DuckDBCustomAWSCredentialsProviderChain>("DuckDBCustomChain", db, chain, require_credentials,
 	                                                                profile, assume_role_arn, external_id,
 	                                                                web_identity_token_file, session_name);
 }
 
 void CreateAwsSecretFunctions::InitializeCurlCertificates(DatabaseInstance &db) {
-	for (string &caFile : certFileLocations) {
-		struct stat buf;
-		if (stat(caFile.c_str(), &buf) == 0) {
-			SELECTED_CURL_CERT_PATH = caFile;
-			DUCKDB_LOG_DEBUG(db, "aws.CaCertificateDetection: CA path: %s", SELECTED_CURL_CERT_PATH);
-			return;
+	// The CA path is process state, read whenever a client is configured. LOAD can run for several databases at the
+	// same time (duckdb/duckdb#28518), so it is detected exactly once and never written again.
+	static std::once_flag detected;
+	std::call_once(detected, [] {
+		for (string &caFile : certFileLocations) {
+			struct stat buf;
+			if (stat(caFile.c_str(), &buf) == 0) {
+				SELECTED_CURL_CERT_PATH = caFile;
+				return;
+			}
 		}
+	});
+	if (!SELECTED_CURL_CERT_PATH.empty()) {
+		DUCKDB_LOG_DEBUG(db, "aws.CaCertificateDetection: CA path: %s", SELECTED_CURL_CERT_PATH);
 	}
 }
 
@@ -637,6 +704,14 @@ void CreateAwsSecretFunctions::Register(ExtensionLoader &loader) {
 		cred_chain_function.named_parameters["http_proxy_password"] = LogicalType::VARCHAR;
 
 		cred_chain_function.named_parameters["refresh"] = LogicalType::VARCHAR;
+
+		// Server-side encryption, registered for the same types as on the httpfs `config` provider
+		if (type != "rds") {
+			cred_chain_function.named_parameters["kms_key_id"] = LogicalType::VARCHAR;
+		}
+		if (type == "s3") {
+			cred_chain_function.named_parameters["sse_c_key"] = LogicalType::VARCHAR;
+		}
 
 		if (type == "r2") {
 			cred_chain_function.named_parameters["account_id"] = LogicalType::VARCHAR;
