@@ -27,6 +27,7 @@
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
 #include <aws/rds/RDSClient.h>
 #include <aws/sts/STSClient.h>
+#include <mutex>
 
 #include <sys/stat.h>
 
@@ -388,6 +389,22 @@ CreateRDSSecretWithProvider(std::shared_ptr<DuckDBCustomAWSCredentialsProviderCh
 	return result;
 }
 
+#ifdef DUCKDB_AWS_STS_ONLY
+//! Every other chain hands the AWS identity of the host to the caller, and these options make the AWS SDK read
+//! host files (profiles, credential_process, token files) outside of the file systems of DuckDB.
+static void ThrowUnlessStsOnly(CreateSecretInput &input) {
+	if (TryGetStringParam(input, "chain") != "sts" || TryGetStringParam(input, "assume_role_arn").empty()) {
+		throw PermissionException("This build of the aws extension only supports credential_chain secrets with "
+		                          "CHAIN 'sts' and an ASSUME_ROLE_ARN");
+	}
+	for (auto option : {"profile", "web_identity_token_file"}) {
+		if (input.options.find(option) != input.options.end()) {
+			throw PermissionException("This build of the aws extension does not support the '%s' option", option);
+		}
+	}
+}
+#endif
+
 //! This is the actual callback function
 unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context, CreateSecretInput &input) {
 	// the credential providers read files and make requests through the AWS SDK, outside of the file systems of DuckDB
@@ -395,6 +412,9 @@ unique_ptr<BaseSecret> CreateAWSSecretFromCredentialChain(ClientContext &context
 		throw PermissionException(
 		    "The credential_chain provider cannot be used when external access is disabled (enable_external_access)");
 	}
+#ifdef DUCKDB_AWS_STS_ONLY
+	ThrowUnlessStsOnly(input);
+#endif
 	AwsInstanceBinding aws_binding(DatabaseInstance::GetDatabase(context));
 	Aws::Auth::AWSCredentials credentials;
 
@@ -637,13 +657,20 @@ BuildAwsCredentialsProvider(DatabaseInstance &db, const std::string &chain, bool
 }
 
 void CreateAwsSecretFunctions::InitializeCurlCertificates(DatabaseInstance &db) {
-	for (string &caFile : certFileLocations) {
-		struct stat buf;
-		if (stat(caFile.c_str(), &buf) == 0) {
-			SELECTED_CURL_CERT_PATH = caFile;
-			DUCKDB_LOG_DEBUG(db, "aws.CaCertificateDetection: CA path: %s", SELECTED_CURL_CERT_PATH);
-			return;
+	// The CA path is process state, read whenever a client is configured. LOAD can run for several databases at the
+	// same time (duckdb/duckdb#28518), so it is detected exactly once and never written again.
+	static std::once_flag detected;
+	std::call_once(detected, [] {
+		for (string &caFile : certFileLocations) {
+			struct stat buf;
+			if (stat(caFile.c_str(), &buf) == 0) {
+				SELECTED_CURL_CERT_PATH = caFile;
+				return;
+			}
 		}
+	});
+	if (!SELECTED_CURL_CERT_PATH.empty()) {
+		DUCKDB_LOG_DEBUG(db, "aws.CaCertificateDetection: CA path: %s", SELECTED_CURL_CERT_PATH);
 	}
 }
 
